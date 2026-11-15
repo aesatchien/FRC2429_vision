@@ -36,9 +36,9 @@ def draw_overlays(image, tag_results, color_results, ctx, training=False, debug=
     default_color = (255, 255, 127)
 
     # Color definitions
-    primary_colors = {'yellow': (0, 255, 0), 'purple':(0, 0, 255), 'green':(255, 255, 255), 'orange': (0, 165, 255), 'red': (0, 0, 255), 'blue': (255, 0, 0)}
-    secondary_colors = {'yellow': (255, 255, 0), 'purple':(255, 0, 255), 'green':(255, 255, 255), 'orange': (0, 200, 255), 'red': (50, 50, 255), 'blue': (255, 50, 50)}
-    text_colors = {'yellow': (0, 255, 255), 'purple':(255, 255, 0), 'green':(255, 255, 255), 'orange': (0, 255, 255), 'red': (128, 128, 255), 'blue': (255, 128, 128)}
+    primary_colors = {'fuel': (0, 255, 0), 'yellow': (0, 255, 0), 'purple':(0, 0, 255), 'green':(255, 255, 255), 'orange': (0, 165, 255), 'red': (0, 0, 255), 'blue': (255, 0, 0)}
+    secondary_colors = {'fuel': (255, 255, 0), 'yellow': (255, 255, 0), 'purple':(255, 0, 255), 'green':(255, 255, 255), 'orange': (0, 200, 255), 'red': (50, 50, 255), 'blue': (255, 50, 50)}
+    text_colors = {'fuel': (0, 255, 255), 'yellow': (0, 255, 255), 'purple':(255, 255, 0), 'green':(255, 255, 255), 'orange': (0, 255, 255), 'red': (128, 128, 255), 'blue': (255, 128, 128)}
 
     # 1. Draw Color Targets
     for color_name, res in color_results.items():

@@ -187,6 +187,59 @@ def test_throttled_to_about_ten_hz():
 
 
 # ------------------------------------------------------------------ 3. from an image
+def test_fuel_config_sees_a_ball_at_four_metres_and_gets_the_distance_right():
+    """The 'fuel' colour: a 5.91 in ball drawn the size it appears at a known distance must be
+    found, and the distance worked back from its width must be that distance.  Also checks
+    the 2023 cone settings ('yellow') really do miss the far one - the reason 'fuel' exists."""
+    import cv2
+    import numpy as np
+    from vision.camera_model import CameraModel
+    from vision.detect_hsv import HSVDetector
+    from vision.hsv_config import get_target_dimensions
+
+    assert abs(get_target_dimensions('fuel') - 0.1501) < 0.0005      # 5.91 in
+
+    width, height = 640, 360
+    cam = CameraModel(width, height, 'c920')
+    detector = HSVDetector(cam)
+    ball = get_target_dimensions('fuel')
+    fov = math.radians(cam.get_fov())
+
+    def pixels_wide(distance):
+        # the inverse of detect_hsv's distance formula
+        return 2 * math.atan(ball / (2 * distance)) / fov * width
+
+    # a colour inside both the 'fuel' and the 'yellow' thresholds, as BGR
+    yellow = cv2.cvtColor(np.uint8([[[21, 220, 220]]]), cv2.COLOR_HSV2BGR)[0][0].tolist()
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    placed = [(1.0, 200), (4.0, 480)]                 # (distance in m, centre x in pixels)
+    for distance, cx in placed:
+        cv2.circle(image, (cx, 180), int(round(pixels_wide(distance) / 2)), yellow, -1)
+
+    result = detector.process(image, 'fuel')
+    assert result['targets'] == 2, f"'fuel' found {result.get('targets')} of 2 balls"
+    for (distance, _), measured in zip(placed, result['distances']):     # largest (nearest) first
+        assert abs(measured - distance) / distance < 0.15,             f"ball drawn for {distance} m measured as {measured:.2f} m"
+
+    assert detector.process(image, 'yellow')['targets'] < 2,         "the 2023 cone settings now see a ball at 4 m too - is 'fuel' still needed?"
+
+
+def test_fuel_config_rejects_a_row_of_touching_balls():
+    import cv2
+    import numpy as np
+    from vision.camera_model import CameraModel
+    from vision.detect_hsv import HSVDetector
+
+    cam = CameraModel(640, 360, 'c920')
+    yellow = cv2.cvtColor(np.uint8([[[21, 220, 220]]]), cv2.COLOR_HSV2BGR)[0][0].tolist()
+    image = np.zeros((360, 640, 3), dtype=np.uint8)
+    for cx in (200, 236, 272, 308):                   # four balls 40 px across, overlapping
+        cv2.circle(image, (cx, 180), 20, yellow, -1)
+    cv2.circle(image, (500, 180), 20, yellow, -1)     # and one on its own
+    result = HSVDetector(cam).process(image, 'fuel')
+    assert result['targets'] == 1, "the merged row should be rejected and the single ball kept"
+
+
 def test_hsv_detector_to_field_positions():
     import cv2
     import numpy as np

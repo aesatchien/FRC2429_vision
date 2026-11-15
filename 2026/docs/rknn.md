@@ -205,7 +205,10 @@ the robot's cameras.
 
 The converter needs x86 Linux. On the Windows PC that means WSL.
 
-**3.1 Install WSL (once).** In Windows PowerShell, as administrator:
+**3.1 Install WSL (once).** Check first, in Windows PowerShell: `wsl -l -v`. If it lists an
+Ubuntu at version 2, WSL is already there: open it (`wsl -d Ubuntu-22.04`) and go to 3.2.
+(The team laptop checked on 2026-11-14 already has `Ubuntu` and `Ubuntu-22.04`, both
+WSL 2.) Otherwise, as administrator:
 
 ```powershell
 wsl --install -d Ubuntu-24.04

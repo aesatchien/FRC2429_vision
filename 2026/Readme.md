@@ -71,8 +71,12 @@ python3 main_multi_processor.py --autorestart --vision config/vision.json [--frc
 
 If a camera stops delivering frames, the acquisition thread detects it after `MAX_CONSECUTIVE_ACQUISITION_FAILURES` consecutive failures (~5 seconds) and signals a fatal error. The process then exits with code `2`.
 
-- **Multi-process mode** (`main_multi_processor.py --autorestart`): the supervisor sees `rc=2`, increments a per-camera restart counter, and relaunches the worker. After **2 consecutive fatal restarts** it calls `sudo reboot`.
-- **Single-process mode** (`main_single_processor.py`): the restart count is stored in `/tmp/vision_fatal_count` so it survives process restarts. After **2 consecutive fatal restarts** it calls `sudo reboot`. The counter resets automatically after 60 seconds of healthy operation.
+- **Multi-process mode** (`main_multi_processor.py --autorestart`): the supervisor relaunches a failed worker. A failure is a **strike** only if that camera has streamed at least once this boot; a camera that never starts is restarted forever but never causes a reboot. **2 strikes** request a reboot. Strikes reset after 3 minutes of healthy streaming. The supervisor's no-frames timer (30 s) starts when the camera connects, not when the worker launches; a worker that hasn't connected after 90 s is restarted (no strike).
+- **Single-process mode** (`main_single_processor.py`): the restart count is stored in `/tmp/vision_fatal_count` so it survives process restarts. After **2 consecutive fatal restarts** it requests a reboot. The counter resets automatically after 60 seconds of healthy operation.
+
+**Reboot guard** (`vision/reboot_guard.py`, both modes) can refuse a requested reboot:
+- **Never while the robot is enabled or connected to the field** (read from `/FMSInfo/FMSControlData` in NetworkTables). The camera keeps being restarted instead.
+- **Only one automatic reboot until the cameras are healthy again.** The marker `~/.vision_auto_reboot_used` is written before rebooting and removed after the cameras have streamed for a while. If it's still there, a camera never recovered, so there are no more reboots: this prevents endless reboot loops. Delete the file to allow reboots again.
 
 ### Why the consecutive-failure counter alone is insufficient
 

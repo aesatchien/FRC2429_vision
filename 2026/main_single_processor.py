@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import sys, os, time, logging, argparse, subprocess
+import sys, os, time, logging, argparse
 from pathlib import Path
 from ntcore import NetworkTableInstance
 
@@ -9,6 +9,7 @@ from vision.network import init_global_flags
 from vision import wpi_rio
 from vision.threaded_pipeline import ThreadedVisionPipeline
 from vision.pipeline_setup import deploy_camera_pipeline
+from vision.reboot_guard import RebootGuard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 log = logging.getLogger("vision")
@@ -55,6 +56,7 @@ if __name__ == "__main__":
 
     # Global NT flags
     nt_global = init_global_flags(ntinst)
+    reboot_guard = RebootGuard(ntinst)
 
     # Build CamCtx list from profile
     contexts = []
@@ -86,6 +88,9 @@ if __name__ == "__main__":
         # After running cleanly long enough, forgive any prior restart streak
         if time.time() - start_time > HEALTHY_UPTIME_S:
             FATAL_RESTART_COUNT_FILE.unlink(missing_ok=True)
+            # All cameras streaming: if we rebooted automatically, that worked - allow it again.
+            if all(ctx.fps > 0 for ctx in contexts):
+                reboot_guard.mark_healthy()
 
         # Check for fatal acquisition failures
         failed = [p for p in pipelines if p.fatal.is_set()]
@@ -95,11 +100,10 @@ if __name__ == "__main__":
             count += 1
             FATAL_RESTART_COUNT_FILE.write_text(str(count))
             if count >= MAX_FATAL_RESTARTS:
-                log.error(f"Camera(s) {names} fatal — restart count {count} >= {MAX_FATAL_RESTARTS}, rebooting")
-                # -n: fail at once instead of waiting for a password (setup.sh installs the sudo rule)
-                result = subprocess.run(["sudo", "-n", "reboot"], capture_output=True, text=True)
-                if result.returncode != 0:
-                    log.error(f"reboot FAILED (rc={result.returncode}): {result.stderr.strip()} — run setup_files/setup.sh")
+                reason = f"Camera(s) {names} fatal — restart count {count} >= {MAX_FATAL_RESTARTS}"
+                # The guard refuses while the robot is enabled, or if we already rebooted without recovering.
+                if not reboot_guard.reboot_if_allowed(reason):
+                    sys.exit(2)   # restart this program instead of the board
             else:
                 log.error(f"Camera(s) {names} fatal — restart count {count}, exiting for restart")
                 sys.exit(2)

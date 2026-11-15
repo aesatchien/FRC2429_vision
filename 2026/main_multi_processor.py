@@ -1,9 +1,10 @@
-1#!/usr/bin/env python3
+#!/usr/bin/env python3
 import sys, os, time, signal, subprocess, argparse, logging, threading, re
 from pathlib import Path
 from ntcore import NetworkTableInstance
 from vision.wpi_config import load_vision_cfg, select_profile
 from vision import wpi_rio
+from vision.reboot_guard import RebootGuard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 log = logging.getLogger("launcher")
@@ -15,7 +16,18 @@ CAM_WORKER_MODULE = "vision.camera_node"
 # seconds while still running, the supervisor force-kills it for a restart.
 # This is the belt-and-suspenders backstop for when the worker's internal watchdog
 # cannot fire (e.g. the process is alive but permanently stuck).
-SUPERVISOR_FPS_TIMEOUT_S = 30
+SUPERVISOR_FPS_TIMEOUT_S = 30   # counted from when the camera connected, not from launch
+
+# A worker that hasn't even connected to its camera after this long is restarted.
+STARTUP_TIMEOUT_S = 90
+
+# Reboot rules (see also vision/reboot_guard.py):
+#   - A failure is a "strike" only if that camera has streamed at least once this boot.
+#     A camera that never starts gets restarted, never rebooted for.
+#   - This many strikes in a row asks for a reboot.
+#   - Strikes reset after the camera streams healthily for HEALTHY_RESET_S.
+REBOOT_AFTER_STRIKES = 2
+HEALTHY_RESET_S = 180
 
 def cpu_map_for_profile(profile, reserve_cores):
     mapping = {}
@@ -38,7 +50,9 @@ def spawn(proc_cmd, log_path):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         cwd=HERE, text=True, bufsize=1
     )
-    return {"p": p, "log": f, "cmd": proc_cmd, "log_path": log_path, "restart_count": 0}
+    return {"p": p, "log": f, "cmd": proc_cmd, "log_path": log_path, "restart_count": 0,
+            "spawned_at": time.time(),
+            "connected_at": None}   # set by the reader when the worker prints its first stats line
 
 def start_reader(name, child, stats):
     # parse: "<name>: 39.9fps  S:123  F:4"
@@ -54,6 +68,9 @@ def start_reader(name, child, stats):
                 pass
             m = pat.search(line)
             if m:
+                # The worker only prints stats after its camera connected, so the first line marks that moment.
+                if child["connected_at"] is None:
+                    child["connected_at"] = time.time()
                 d = stats.setdefault(name, {})
                 d["fps_out"] = float(m.group("fps"))
                 d["S"] = int(m.group("S"))
@@ -153,6 +170,12 @@ def main():
 
     # Per-camera time of last nonzero FPS reading (initialized to now for startup grace).
     last_nonzero_fps = {name: time.time() for name in cam_names}
+    # Has this camera delivered frames at least once this boot? Only then do failures count as strikes.
+    has_streamed = {name: False for name in cam_names}
+    # When the current unbroken run of nonzero FPS began (None = not streaming right now).
+    streaming_since = {name: None for name in cam_names}
+
+    reboot_guard = RebootGuard(nt)
 
     # signals
     stopping = {"flag": False}
@@ -174,25 +197,31 @@ def main():
             if rc is None: continue
             print("") # Clear the status line so the log isn't overwritten
             log.warning(f"{key} exited rc={rc}")
-            ch["log"].flush(); ch["log"].close()
+            # terminate() may already have closed it (when the supervisor stopped this worker).
+            if not ch["log"].closed:
+                ch["log"].flush(); ch["log"].close()
             if args.autorestart and not stopping["flag"]:
-                # rc==2: worker's own fatal signal; supervisor_killed: we force-killed
-                # it because FPS was dead.  Both count as acquisition failures.
-                if rc == 2 or ch.get("supervisor_killed"):
+                cam_name = key.split("cam:", 1)[1]
+                # rc==2: the worker's own fatal signal; supervisor_killed: we stopped it (no frames,
+                # or it never connected). Anything else is a clean exit or a config error.
+                failed = (rc == 2 or ch.get("supervisor_killed"))
+                if failed and has_streamed[cam_name]:
+                    # It worked earlier this boot and then died: that's a strike.
                     ch["restart_count"] += 1
-                    if ch["restart_count"] >= 2:
-                        log.error(f"{key} has fatal-restarted {ch['restart_count']} times in a row — rebooting")
-                        # -n: fail at once instead of waiting for a password (setup.sh installs the sudo rule)
-                        result = subprocess.run(["sudo", "-n", "reboot"], capture_output=True, text=True)
-                        if result.returncode != 0:
-                            log.error(f"reboot FAILED (rc={result.returncode}): {result.stderr.strip()} — run setup_files/setup.sh")
+                    log.warning(f"{key} strike {ch['restart_count']} (reboot requested at {REBOOT_AFTER_STRIKES})")
+                    if ch["restart_count"] >= REBOOT_AFTER_STRIKES:
+                        reboot_guard.reboot_if_allowed(f"{key} failed {ch['restart_count']} times after streaming")
+                elif failed:
+                    # Never streamed this boot (slow or missing camera): restart it, don't count it.
+                    log.warning(f"{key} has not streamed yet this boot - restarting (not a strike)")
                 else:
                     ch["restart_count"] = 0  # clean exit or config error; reset streak
                 time.sleep(0.5)
                 new = spawn(ch["cmd"], ch["log_path"])
                 new["restart_count"] = ch["restart_count"]  # carry the count forward
                 children[key] = new
-                cam_name = key.split("cam:", 1)[1]
+                stats.pop(cam_name, None)          # forget the dead worker's FPS so it can't look alive
+                streaming_since[cam_name] = None
                 start_reader(cam_name, new, stats)
                 last_nonzero_fps[cam_name] = time.time()  # reset watchdog timer for fresh start
                 log.info(f"restarted {key} (restart_count={new['restart_count']})")
@@ -217,18 +246,45 @@ def main():
                 # produced no output for too long (worker's internal watchdog may be
                 # stuck if grabFrame blocks inside WPILib's reconnect loop).
                 key = f"cam:{name}"
+                ch = children.get(key)
                 if fps_val > 0.0:
                     last_nonzero_fps[name] = now
-                elif args.autorestart and not stopping["flag"]:
-                    ch = children.get(key)
-                    if ch and ch["p"].poll() is None:  # still running but silent
-                        dead_secs = now - last_nonzero_fps[name]
-                        if dead_secs > SUPERVISOR_FPS_TIMEOUT_S:
-                            log.warning(
-                                f"{key} zero FPS for {dead_secs:.0f}s — supervisor forcing restart"
-                            )
-                            ch["supervisor_killed"] = True
-                            terminate(ch)
+                    has_streamed[name] = True
+                    if streaming_since[name] is None:
+                        streaming_since[name] = now
+                    # Streaming healthily for a while: forget old strikes.
+                    healthy_secs = now - streaming_since[name]
+                    if ch and ch["restart_count"] > 0 and healthy_secs > HEALTHY_RESET_S:
+                        log.info(f"{key} healthy for {healthy_secs:.0f}s - strikes reset")
+                        ch["restart_count"] = 0
+                else:
+                    streaming_since[name] = None
+                    running = ch is not None and ch["p"].poll() is None
+                    if args.autorestart and not stopping["flag"] and running:
+                        connected_at = ch["connected_at"]
+                        if connected_at is None:
+                            # Still waiting for its camera. Give it longer before restarting it.
+                            starting_secs = now - ch["spawned_at"]
+                            if starting_secs > STARTUP_TIMEOUT_S:
+                                log.warning(f"{key} not connected after {starting_secs:.0f}s — restarting it")
+                                ch["supervisor_killed"] = True
+                                terminate(ch)
+                        else:
+                            # Connected: the no-frames clock starts at connection, not at launch.
+                            clock_start = max(last_nonzero_fps[name], connected_at)
+                            dead_secs = now - clock_start
+                            if dead_secs > SUPERVISOR_FPS_TIMEOUT_S:
+                                log.warning(f"{key} zero FPS for {dead_secs:.0f}s since connecting — restarting it")
+                                ch["supervisor_killed"] = True
+                                terminate(ch)
+
+            # Every camera healthy for a while: if we rebooted automatically, that worked - allow it again.
+            all_healthy = all(
+                streaming_since[n] is not None and now - streaming_since[n] > HEALTHY_RESET_S
+                for n in cam_names
+            )
+            if all_healthy:
+                reboot_guard.mark_healthy()
 
             print("  ".join(parts), end="\r", flush=True)
             last_print = now

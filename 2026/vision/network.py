@@ -1,5 +1,12 @@
+import time
+
 from ntcore import PubSubOptions
-from wpimath.geometry import Pose2d
+from wpimath.geometry import Pose2d, Translation2d
+
+# field_positions is read by the robot when a driver asks for a path through the targets,
+# and it only needs the list to be under 1 s old - so 10 Hz, not the 50 Hz of the NT thread.
+# The robot logs every NT value to disk; an array at 50 Hz per camera is a lot of log.
+FIELD_POSITIONS_PERIOD_S = 0.1
 
 def init_global_flags(ntinst):
     cams = ntinst.getTable("Cameras")
@@ -61,6 +68,13 @@ def init_cam_entries(ntinst, ctx):
             "rotation": t.getDoubleTopic(f"{key}/rotation").publish(),
             "strafe":   t.getDoubleTopic(f"{key}/strafe").publish(),
         }
+        if key != "tags":
+            # EVERY target of this colour, in field coordinates (see vision/field_targets.py).
+            # keepDuplicates so the timestamp advances while the list does not change - the
+            # robot uses the timestamp to tell a live list from a stale one.
+            ctx.nt["targets"][key]["field_positions"] = t.getStructArrayTopic(
+                f"{key}/field_positions", Translation2d).publish(heartbeat_options)
+    ctx.nt["field_positions_last"] = 0.0
     # tag pose slots
     ctx.nt["tag_poses"] = [
         t.getDoubleArrayTopic("poses/tag1").publish(),
@@ -73,8 +87,15 @@ def update_cam_entries(ctx, tags, colors, ntinst):
     Used by both threaded_pipeline.py (production) and local_tester.py (dev).
     """
     # Update Colors
+    now = time.monotonic()
+    send_field_positions = now - ctx.nt.get("field_positions_last", 0.0) >= FIELD_POSITIONS_PERIOD_S
+    if send_field_positions:
+        ctx.nt["field_positions_last"] = now
     for key in ctx.colors:
         tgt = colors.get(key, {})
+        if send_field_positions and "field_positions" in ctx.nt["targets"][key]:
+            # an empty list when nothing is seen (or the robot pose is unknown) - never stale data
+            ctx.nt["targets"][key]["field_positions"].set(tgt.get("field_positions", []))
         ctx.nt["targets"][key]["targets"].set(tgt.get("targets", 0))
         if tgt.get("targets", 0) > 0:
             ids = tgt.get("ids", [])

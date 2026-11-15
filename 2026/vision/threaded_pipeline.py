@@ -17,6 +17,7 @@ import ntcore
 from vision.visual_overlays import draw_overlays
 from vision.tagmanager import TagManager
 from vision.network import update_cam_entries
+from vision.field_targets import fresh_robot_pose, to_field_positions
 log = logging.getLogger("pipeline")
 
 # Number of consecutive acquisition failures before signaling a fatal restart.
@@ -299,11 +300,20 @@ class ThreadedVisionPipeline:
                 debug = False if self.nt_global.get("debug") is None else self.nt_global["debug"].get()
                 train_box = self.nt_global["training_box"].getDoubleArray([0.5, 0.5])
 
+                # The robot's pose now, read once per frame: it places every target seen in
+                # this frame on the field (vision/field_targets.py).  None if the robot is
+                # not publishing one - the field_positions list is then empty.
+                robot_pose = fresh_robot_pose(self.nt_global)
+
                 # Run HSV Detector for each color
                 res = {}
                 for color in self.ctx.colors:
                     if color == 'tags': continue
                     color_res = self.ctx.hsv_detector.process(local_img, color, training=training, train_box=train_box)
+                    if color_res:
+                        color_res['field_positions'] = to_field_positions(
+                            color_res.get('distances', []), color_res.get('rotations', []),
+                            self.ctx.orientation, robot_pose)
                     res[color] = color_res
                     
                     # Hoist training stats to top level so overlay_drawer can find it

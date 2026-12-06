@@ -1,6 +1,7 @@
 #!/bin/bash
-# FRC 2429 vision coprocessor setup - Raspberry Pi 4/5 and Orange Pi 5.
-# Works on Raspberry Pi OS Bookworm/Trixie and Ubuntu 22.04/24.04.
+# FRC 2429 vision coprocessor setup - Raspberry Pi 4/5 and Orange Pi 5 / 5 Pro.
+# Works on Raspberry Pi OS Bookworm/Trixie and Ubuntu 22.04/24.04
+# (incl. the Joshua-Riek ubuntu-rockchip 24.04 server image; log in as ubuntu, then make an orangepi user).
 # Safe to run again at any time; every step checks before it changes anything.
 #
 #   1. Clone the repo, then run as your normal user (NOT with sudo):
@@ -10,6 +11,12 @@
 #   3. sudo reboot
 
 set -euo pipefail   # stop on the first error, unset variable, or failed pipe
+
+# Keep a copy of everything this script prints in ~/logs/setup_<date>.log
+mkdir -p "$HOME/logs"
+SETUP_LOG="$HOME/logs/setup_$(date +%Y%m%d_%H%M%S).log"
+exec > >(tee -a "$SETUP_LOG") 2>&1
+echo "Logging to $SETUP_LOG"
 
 # --- Paths: worked out from where this script lives, so no /home/pi assumptions ---
 SETUP_DIR="$(cd "$(dirname "$0")" && pwd)"    # .../2026/setup_files
@@ -52,19 +59,30 @@ check_internet() {
     fi
 }
 
+# NEEDRESTART_MODE=l: on Ubuntu, apt's needrestart only LISTS services that need a restart instead
+# of restarting them mid-install (we reboot at the end anyway). Ignored where needrestart isn't installed.
+APT="sudo NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get"
+
 install_system_packages() {
     log "Installing system packages..."
-    sudo apt-get update
-    sudo apt-get upgrade -y
+    # Orange Pi 5 Pro (Joshua-Riek Ubuntu 24.04 image): this Bluetooth service never finishes
+    # starting (its unit passes "&" to brcm_patchram_plus as a quoted argument), so restarting it
+    # hangs apt forever and it holds up every boot. The robot doesn't use Bluetooth.
+    if systemctl list-unit-files ap6256s-bluetooth.service > /dev/null 2>&1; then
+        echo "Disabling ap6256s-bluetooth.service (hangs on start/restart; not needed)."
+        sudo systemctl disable --now ap6256s-bluetooth.service || true
+    fi
+    $APT update
+    $APT upgrade -y
     # Only package names that exist on every OS we support.
     # (libgl1-mesa-glx is gone in Trixie; we don't need it because OpenCV is the headless build.)
-    sudo apt-get install -y git curl python3-venv v4l-utils network-manager
+    $APT install -y git curl python3-venv v4l-utils network-manager
 }
 
 install_pyenv_python() {
     echo "System Python is older than 3.11, so building Python $PYENV_PY_VERSION with pyenv (10-30 min)."
     # Build tools for compiling Python. libncurses-dev is the name that exists on every release.
-    sudo apt-get install -y build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev \
+    $APT install -y build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev \
         libsqlite3-dev libffi-dev liblzma-dev tk-dev uuid-dev libncurses-dev xz-utils
     if [ ! -d "$HOME/.pyenv" ]; then
         curl -fsSL https://pyenv.run | bash
@@ -118,9 +136,88 @@ install_reboot_permission() {
     echo "Installed: $RULE"
 }
 
+tune_orange_pi_ubuntu() {
+    # Orange Pi on Ubuntu (found on the Joshua-Riek ubuntu-rockchip 24.04 server image, Orange Pi 5 Pro).
+    # Every step checks for the specific problem first, so on images without it nothing changes.
+    if [[ "$BOARD" != *"Orange Pi"* ]] || [ "${ID:-}" != "ubuntu" ]; then
+        return
+    fi
+    log "Orange Pi + Ubuntu: network handoff and boot speed..."
+
+    # 1. Ubuntu server ships /usr/lib/NetworkManager/conf.d/10-globally-managed-devices.conf, which
+    #    leaves every device EXCEPT Wi-Fi unmanaged - the static 'ethernet' profile would never come up.
+    #    An empty file with the same name in /etc overrides it.
+    if [ -f /usr/lib/NetworkManager/conf.d/10-globally-managed-devices.conf ] \
+       && [ ! -f /etc/NetworkManager/conf.d/10-globally-managed-devices.conf ]; then
+        sudo touch /etc/NetworkManager/conf.d/10-globally-managed-devices.conf
+        echo "NetworkManager now manages ethernet too."
+    fi
+
+    # 2. Netplan: hand everything to NetworkManager.
+    #    - Wi-Fi files (e.g. a home 60-wifi.yaml used to get online for setup) are kept, renderer switched.
+    #    - Files NetworkManager wrote itself (90-NM-*.yaml, e.g. the 'ethernet' profile) or that
+    #      already use it (e.g. Orange Pi OS images) are left alone.
+    #    - Anything else (cloud-init's DHCP-on-every-port 50-cloud-init.yaml) is renamed *.disabled.
+    if [ -d /etc/netplan ]; then
+        for f in /etc/netplan/*.yaml; do
+            [ -e "$f" ] || continue
+            name="$(basename "$f")"
+            if [ "$name" = "01-network-manager-all.yaml" ] || [[ "$name" == 90-NM-* ]]; then
+                continue
+            elif sudo grep -q 'renderer: *NetworkManager' "$f"; then
+                continue
+            elif sudo grep -q '^\s*wifis:' "$f"; then
+                if sudo grep -q 'renderer: *networkd' "$f"; then
+                    sudo sed -i 's/renderer: *networkd/renderer: NetworkManager/' "$f"
+                    echo "Kept Wi-Fi config $name, now run by NetworkManager."
+                fi
+            else
+                sudo mv "$f" "$f.disabled"
+                echo "Disabled $name (renamed to $name.disabled)."
+            fi
+        done
+        printf 'network:\n  version: 2\n  renderer: NetworkManager\n' \
+            | sudo tee /etc/netplan/01-network-manager-all.yaml > /dev/null
+        sudo chmod 600 /etc/netplan/01-network-manager-all.yaml
+    fi
+
+    # 3. Boot speed. With NetworkManager running everything, systemd-networkd manages nothing, so
+    #    systemd-networkd-wait-online sat out its full 2-minute timeout on every boot.
+    #    NetworkManager-wait-online is off too (~9 s): runCamera waits for its own 10.24.29.x address.
+    sudo systemctl disable systemd-networkd.service systemd-networkd.socket 2>/dev/null || true
+    sudo systemctl mask systemd-networkd-wait-online.service
+    sudo systemctl disable NetworkManager-wait-online.service 2>/dev/null || true
+
+    # 4. cloud-init only matters on the first boot of the image, but it runs on every boot and
+    #    waits on the network. (Pi images keep it: set_identity.sh edits their user-data instead.)
+    if [ -d /etc/cloud ] && [ ! -f /boot/firmware/user-data ]; then
+        sudo touch /etc/cloud/cloud-init.disabled
+        echo "cloud-init disabled."
+    fi
+
+    # 5. snapd adds seconds to every boot and nothing here uses snaps. Purge it and pin it out.
+    if dpkg -s snapd > /dev/null 2>&1; then
+        echo "Removing snapd..."
+        $APT purge -y snapd
+        sudo rm -rf /snap /var/snap /var/lib/snapd /var/cache/snapd "$HOME/snap"
+    fi
+    printf '# FRC 2429: keep snapd off this board (boot time)\nPackage: snapd\nPin: release a=*\nPin-Priority: -10\n' \
+        | sudo tee /etc/apt/preferences.d/no-snapd.pref > /dev/null
+
+    # 6. U-Boot's extlinux menu waits 2 s on every boot. /usr/share/u-boot-menu/conf.d/ubuntu.conf
+    #    overrides /etc/default/u-boot, but /etc/u-boot-menu/conf.d/ is read after it.
+    if command -v u-boot-update > /dev/null; then
+        sudo mkdir -p /etc/u-boot-menu/conf.d
+        printf 'U_BOOT_PROMPT="0"\nU_BOOT_TIMEOUT="1"\n' | sudo tee /etc/u-boot-menu/conf.d/99-frc2429.conf > /dev/null
+        sudo u-boot-update > /dev/null
+        echo "U-Boot boot menu delay removed."
+    fi
+}
+
 setup_ethernet() {
     log "Setting up the static 'ethernet' profile..."
-    # Use the first wired interface: eth0 on a Pi, enP3p49s0 or enP4p65s0 on an Orange Pi 5 Plus.
+    # Use the first wired interface: eth0 on a Pi, enP3p49s0 or enP4p65s0 on an Orange Pi 5 Plus,
+    # enP4p65s0 on an Orange Pi 5 Pro (Ubuntu 24.04, yt6801 driver).
     # To choose a different port:  ETH_IF=enP4p65s0 bash setup_files/setup.sh
     WIRED_DEVICES="$(nmcli -t -f DEVICE,TYPE device | grep ':ethernet$' || true)"
     FIRST_WIRED="$(echo "$WIRED_DEVICES" | head -n 1 | cut -d: -f1)"
@@ -200,6 +297,7 @@ install_system_packages
 choose_python
 setup_venv
 install_reboot_permission
+tune_orange_pi_ubuntu
 setup_ethernet
 setup_shop_wifi
 setup_bashrc

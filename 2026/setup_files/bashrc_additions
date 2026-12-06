@@ -34,3 +34,7 @@ alias camsettings='v4l2-ctl -d /dev/video0 --list-ctrls-menus'
 # Wi-Fi on/off for competition (works on Pi and Orange Pi; reboots)
 alias stopwlan="bash $VISION_SETUP_DIR/wifi_power.sh off"
 alias startwlan="bash $VISION_SETUP_DIR/wifi_power.sh on"
+
+# Bluetooth on/off (works on Pi and Orange Pi; reboots)
+alias stopbt="bash $VISION_SETUP_DIR/bt_power.sh off"
+alias startbt="bash $VISION_SETUP_DIR/bt_power.sh on"

@@ -5,6 +5,8 @@
 [Unit]
 Description=FRC Vision Camera Service
 # Start after the network is configured (network.target only means "network stack loaded").
+# On Orange Pi + Ubuntu, setup.sh turns the wait-online services off for boot speed, so this is
+# reached right away there; runCamera itself waits up to 30 s for the 10.24.29.x address.
 Wants=network-online.target
 After=network-online.target
 

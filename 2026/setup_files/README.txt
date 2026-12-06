@@ -23,6 +23,7 @@ FILES
   requirements-pi.txt          Exact Python package versions.
   bashrc_additions             Aliases (gopy, startcams, stopcams, logcams, stopwlan, startwlan...).
   wifi_power.sh                Wi-Fi off/on for competition (called by stopwlan/startwlan).
+  bt_power.sh                  Bluetooth off/on (called by stopbt/startbt).
   remove_runcamera.sh          Uninstall the service.
   .gitattributes               Keeps Linux line endings on these scripts when committed from Windows.
 
@@ -58,3 +59,31 @@ WHAT CHANGED (Sept 2026) AND WHY
   (It was in a public repo: change the Wi-Fi password.)
 - Fixed three hostnames that existed in only one config file:
   frc-pi4-dual-c920, frc-pi4-single-c920, frc-orange5-single-arducam.
+
+
+ORANGE PI 5 PRO ON UBUNTU 24.04 (Dec 2026)
+Image: Joshua-Riek ubuntu-rockchip v2.4.0, ubuntu-24.04-preinstalled-server-arm64-orangepi-5-pro.img.xz
+(the project is archived; v2.4.0 is the last build). Avoid the Orange Pi website images.
+1. Flash with Raspberry Pi Imager ("Use custom"), say No to customisation.
+2. Get it online for setup: ethernet to a home router is simplest (DHCP works out of the box).
+   Wi-Fi needs a netplan file or a console login - see "nmcli --ask dev wifi connect".
+3. Log in as ubuntu/ubuntu (forced password change). Make an orangepi user to match the
+   other boards (groups adm,cdrom,sudo,dip,video,lxd,dialout), copy your SSH key, then
+   delete ubuntu once orangepi works:  sudo deluser --remove-home ubuntu
+4. Then NEW BOARD steps 2-6 as orangepi.
+
+What setup.sh does on this image (tune_orange_pi_ubuntu) and why:
+- Ethernet is enP4p65s0 (yt6801). Ubuntu server leaves non-Wi-Fi devices unmanaged by
+  NetworkManager, so the static profile would never come up - setup.sh overrides that.
+- Netplan is handed to NetworkManager. Wi-Fi yaml files are kept; cloud-init's DHCP file is
+  renamed *.disabled. NetworkManager stores profiles you add with nmcli as /etc/netplan/90-NM-*.yaml.
+- Boot went from 2 min 20 s to ~16 s to the login prompt: systemd-networkd-wait-online
+  (2-min timeout, nothing to wait for), NetworkManager-wait-online, cloud-init, snapd and the
+  2 s U-Boot menu are all off. Watch out if you add services that need network-online.target.
+- ap6256s-bluetooth.service never finishes starting (image bug), which hangs apt upgrades and
+  boot. setup.sh disables it; startbt turns it back on (then stopbt before apt upgrade).
+- Wi-Fi driver is brcmfmac (wifi_power.sh detects it). No 127.0.1.1 line in /etc/hosts
+  (set_identity.sh adds it).
+- The NPU driver (RKNPU v0.9.7) is in the kernel - see docs/rknn.md.
+- Upgrades: sudo apt update && sudo NEEDRESTART_MODE=l apt upgrade -y
+  Use upgrade, not full-upgrade (linux-firmware is held back on purpose).
